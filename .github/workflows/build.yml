@@ -1,0 +1,61 @@
+name: Build ViceHUD-Native (PS5, 14.23+ SDK)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18 llvm-18-dev clang-18 lld-18 unzip wget make git
+
+      - name: Build PS5 payload SDK (pinned commit with 14.23-14.42 offsets)
+        env:
+          SDK_REPO: https://github.com/ps5-payload-dev/sdk.git
+          SDK_COMMIT: dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
+        run: |
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          git clone "$SDK_REPO" "$RUNNER_TEMP/sdk-src"
+          git -C "$RUNNER_TEMP/sdk-src" checkout "$SDK_COMMIT"
+          test "$(git -C "$RUNNER_TEMP/sdk-src" rev-parse HEAD)" = "$SDK_COMMIT"
+          make -C "$RUNNER_TEMP/sdk-src" DESTDIR="$RUNNER_TEMP/ps5-payload-sdk" -j"$(nproc)" install
+          test -f "$RUNNER_TEMP/ps5-payload-sdk/toolchain/prospero.mk"
+          echo "PS5_PAYLOAD_SDK=$RUNNER_TEMP/ps5-payload-sdk" >> "$GITHUB_ENV"
+
+      - name: Build ViceHUD-Native.elf
+        run: |
+          set -euo pipefail
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          SDK="$PS5_PAYLOAD_SDK"
+          ls "$SDK/bin" | head -20
+          mkdir -p build-ps5
+          ZLIB_SRCS="inflate.c inffast.c inftrees.c adler32.c crc32.c zutil.c uncompr.c"
+          ZLIB_OBJS=""
+          for s in $ZLIB_SRCS; do
+            "$SDK/bin/prospero-clang" -c -O2 -I third_party/zlib "third_party/zlib/$s" -o "build-ps5/$s.o"
+            ZLIB_OBJS="$ZLIB_OBJS build-ps5/$s.o"
+          done
+          "$SDK/bin/prospero-clang++" -nostartfiles -std=c++20 -O2 \
+            -I core -I third_party/zlib -I ps5 \
+            "$SDK/target/lib/crt1.o" \
+            core/index.cpp core/scheduler.cpp ps5/main.cpp \
+            $ZLIB_OBJS -o build-ps5/ViceHUD-Native.elf
+          ls -l build-ps5/ViceHUD-Native.elf
+          sha256sum build-ps5/ViceHUD-Native.elf | tee build-ps5/ViceHUD-Native.elf.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ViceHUD-Native-01003002
+          path: |
+            build-ps5/ViceHUD-Native.elf
+            build-ps5/ViceHUD-Native.elf.sha256

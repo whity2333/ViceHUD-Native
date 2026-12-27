@@ -36,6 +36,7 @@
 
 #include "index.hpp"
 #include "game_profile.h"
+#include "stub_relocs.h"
 #include "track_metadata.h"
 #include "vice_config.h"
 #include "web_settings.h"
@@ -271,12 +272,122 @@ bool title_of_pid(pid_t pid, char out[16]) {
     return false;
 }
 
+// ---- Runtime image slide (FPKG eboot may be mapped at a randomized base, e.g. 0x2d548000) ----
+static uint64_t g_image_slide = 0;
+static GameProfile g_reloc_profile;
+static uint8_t g_reloc_sub_stub[8192];
+static uint8_t g_reloc_card_stub[8192];
+static uint8_t g_reloc_pad_stub[1024];
+
+static void add_slide(uint64_t& a, uint64_t slide) {
+    if (a != 0) a += slide;
+}
+
+static void relocate_stub(const uint8_t* src, size_t n, uint8_t* dst,
+                          const StubReloc* rel, size_t nrel, uint64_t slide) {
+    if (n > 8192) n = 8192;
+    std::memcpy(dst, src, n);
+    if (!slide) return;
+    for (size_t i = 0; i < nrel; ++i) {
+        uint64_t v = 0;
+        std::memcpy(&v, dst + rel[i].off, rel[i].size);
+        v += slide;
+        std::memcpy(dst + rel[i].off, &v, rel[i].size);
+    }
+}
+
+static bool probe_profile_at(const GameMem& mem, const GameProfile& p, uint64_t slide) {
+    uint8_t sig[8]{};
+    return mem.read(p.player_ped_id + slide, sig, 8) &&
+           std::memcmp(sig, kOrigPlayerPedPrologue, 8) == 0;
+}
+
+// Locate the runtime base of the game's eboot image (mapbase - 0x400000).
+// Uses the SDK dynlib walk first; falls back to scanning for the GET_ENTITY_COORDS
+// hook call bytes (position independent inside the code segment).
+static bool find_image_slide(const GameMem& mem, const GameProfile& p, uint64_t* out) {
+    uint32_t handle = 0;
+    if (kernel_dynlib_handle(mem.pid, "eboot.bin", &handle) == 0 && handle != 0) {
+        intptr_t mb = kernel_dynlib_mapbase_addr(mem.pid, handle);
+        if (mb > 0x10000 && mb < 0x100000000LL && (static_cast<uint64_t>(mb) & 0xfffULL) == 0) {
+            uint64_t slide = static_cast<uint64_t>(mb) - 0x400000ULL;
+            if (probe_profile_at(mem, p, slide)) { *out = slide; return true; }
+        }
+    }
+    static const uint8_t pat[8] = {0xe8, 0xea, 0x24, 0x58, 0xf9, 0x48, 0x8b, 0x03};
+    static uint8_t chunk[0x40000];
+    for (uint64_t a = 0x10000000ULL; a < 0x40000000ULL; a += sizeof(chunk)) {
+        if (kernel_proc_copyout(mem.pid, static_cast<intptr_t>(a), chunk, sizeof(chunk)) != 0) continue;
+        for (size_t i = 0; i + sizeof(pat) <= sizeof(chunk); ++i) {
+            if (chunk[i] != pat[0] || std::memcmp(chunk + i, pat, sizeof(pat)) != 0) continue;
+            uint64_t found = a + i;
+            if (found < p.hook_site) continue;
+            uint64_t slide = found - p.hook_site;
+            if (probe_profile_at(mem, p, slide)) { *out = slide; return true; }
+        }
+    }
+    return false;
+}
+
 const GameProfile* detect_game_profile(const GameMem& mem) {
     uint8_t sig[8]{};
     for (const auto& p : kProfiles) {
         if (mem.read(p.player_ped_id, sig, 8) && std::memcmp(sig, kOrigPlayerPedPrologue, 8) == 0) {
+            g_image_slide = 0;
             return &p;
         }
+    }
+    // Retry with the runtime image slide (FPKG eboot mapped away from 0x400000).
+    for (const auto& p : kProfiles) {
+        uint64_t slide = 0;
+        if (!find_image_slide(mem, p, &slide) || slide == 0) continue;
+        g_image_slide = slide;
+        g_reloc_profile = p;
+        add_slide(g_reloc_profile.player_ped_id, slide);
+        add_slide(g_reloc_profile.hook_site, slide);
+        add_slide(g_reloc_profile.cave_sub, slide);
+        add_slide(g_reloc_profile.cave_card, slide);
+        add_slide(g_reloc_profile.card_mbox_addr, slide);
+        add_slide(g_reloc_profile.card_state_addr, slide);
+        add_slide(g_reloc_profile.old_mbox_addr, slide);
+        add_slide(g_reloc_profile.old_state_addr, slide);
+        add_slide(g_reloc_profile.acq_slot, slide);
+        add_slide(g_reloc_profile.acq_orig, slide);
+        add_slide(g_reloc_profile.hud_list, slide);
+        add_slide(g_reloc_profile.hud_ready, slide);
+        add_slide(g_reloc_profile.sub_mgr_ptr, slide);
+        add_slide(g_reloc_profile.game_time_ms, slide);
+        add_slide(g_reloc_profile.code_paused, slide);
+        add_slide(g_reloc_profile.user_paused, slide);
+        add_slide(g_reloc_profile.sys_paused, slide);
+        add_slide(g_reloc_profile.wave_pool, slide);
+        add_slide(g_reloc_profile.active_mask, slide);
+        add_slide(g_reloc_profile.node_kinds, slide);
+        add_slide(g_reloc_profile.wave_vtable, slide);
+        add_slide(g_reloc_profile.recv_vtable, slide);
+        add_slide(g_reloc_profile.bank_pool_ptr, slide);
+        add_slide(g_reloc_profile.audio_engine, slide);
+        add_slide(g_reloc_profile.edge_table, slide);
+        add_slide(g_reloc_profile.radio_mgr_ptr, slide);
+        add_slide(g_reloc_profile.text_obj_vtable, slide);
+        add_slide(g_reloc_profile.text_store_pool, slide);
+        add_slide(g_reloc_profile.text_store_bitmap, slide);
+        add_slide(g_reloc_profile.pad_call_site, slide);
+        add_slide(g_reloc_profile.pad_plt, slide);
+        // Relocate the embedded absolute addresses inside the injected stubs.
+        // Relocation tables are for the 01.003.001 / 01.003.002 (01003001) stubs.
+        if (std::strcmp(p.version_name, "01.003.001") == 0) {
+            relocate_stub(p.sub_stub_bytes, p.sub_stub_size, g_reloc_sub_stub,
+                          kSubStubRelocs, kSubStubRelocsCount, slide);
+            relocate_stub(p.card_stub_bytes, p.card_stub_size, g_reloc_card_stub,
+                          kCardStubRelocs, kCardStubRelocsCount, slide);
+            relocate_stub(p.pad_stub_bytes, p.pad_stub_size, g_reloc_pad_stub,
+                          kPadStubRelocs, kPadStubRelocsCount, slide);
+            g_reloc_profile.sub_stub_bytes = g_reloc_sub_stub;
+            g_reloc_profile.card_stub_bytes = g_reloc_card_stub;
+            g_reloc_profile.pad_stub_bytes = g_reloc_pad_stub;
+        }
+        return &g_reloc_profile;
     }
     return nullptr;
 }
@@ -3045,7 +3156,8 @@ void run_session(pid_t pid, const BankTable& bank_tbl, TrackCache& track_cache, 
         return;
     }
     g_gp = detected;
-    logf("Detected GTA VI build %s on PID %d", g_gp->version_name, static_cast<int>(pid));
+    logf("Detected GTA VI build %s on PID %d (image slide 0x%llx)", g_gp->version_name,
+         static_cast<int>(pid), static_cast<unsigned long long>(g_image_slide));
 
     SubtitleBridge bridge(mem);
     PoliceCardBridge card(mem, cfg);
