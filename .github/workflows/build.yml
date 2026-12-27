@@ -17,7 +17,7 @@ jobs:
       - name: Install LLVM 18
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18 llvm-18-dev clang-18 lld-18 unzip wget make git
+          sudo apt-get install -y llvm-18 llvm-18-dev clang-18 lld-18 cmake unzip wget xz-utils make git
 
       - name: Build PS5 payload SDK (pinned commit with 14.23-14.42 offsets)
         env:
@@ -29,7 +29,11 @@ jobs:
           git -C "$RUNNER_TEMP/sdk-src" checkout "$SDK_COMMIT"
           test "$(git -C "$RUNNER_TEMP/sdk-src" rev-parse HEAD)" = "$SDK_COMMIT"
           make -C "$RUNNER_TEMP/sdk-src" DESTDIR="$RUNNER_TEMP/ps5-payload-sdk" -j"$(nproc)" install
+          export PS5_PAYLOAD_SDK="$RUNNER_TEMP/ps5-payload-sdk"
+          export MAKEFLAGS="-j$(nproc)"
+          (cd "$RUNNER_TEMP/sdk-src" && ./libcxx.sh)
           test -f "$RUNNER_TEMP/ps5-payload-sdk/toolchain/prospero.mk"
+          test -d "$RUNNER_TEMP/ps5-payload-sdk/target/include/c++/v1"
           echo "PS5_PAYLOAD_SDK=$RUNNER_TEMP/ps5-payload-sdk" >> "$GITHUB_ENV"
 
       - name: Build ViceHUD-Native.elf
